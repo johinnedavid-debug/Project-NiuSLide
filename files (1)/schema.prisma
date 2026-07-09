@@ -1,0 +1,840 @@
+// ============================================================================
+// LMS PLATFORM — PRISMA SCHEMA
+// ============================================================================
+// Conventions:
+//  - All PKs are UUID (cuid2 would also work; UUID chosen for cross-system
+//    portability / easier data export to DoE-style external reports later).
+//  - `deletedAt` = soft delete. Never hard-delete anything referenced by
+//    grades, certificates, payments, or audit logs.
+//  - `createdAt` / `updatedAt` on every table for auditability.
+//  - Money stored as Int (cents) to avoid float rounding errors.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum OrganizationType {
+  SCHOOL
+  UNIVERSITY
+  DISTRICT
+  GOVERNMENT_BOARD
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+  REMOVED
+}
+
+enum CourseStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  COMPLETED
+  DROPPED
+  PENDING_APPROVAL
+}
+
+enum LessonType {
+  TEXT
+  VIDEO
+  LIVE
+  DOCUMENT
+  SCORM
+}
+
+enum QuestionType {
+  MCQ
+  TRUE_FALSE
+  SHORT_ANSWER
+  ESSAY
+  MATCHING
+  CODE
+}
+
+enum AssessmentKind {
+  QUIZ
+  EXAM
+}
+
+enum AttemptStatus {
+  IN_PROGRESS
+  SUBMITTED
+  GRADED
+  EXPIRED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  EXCUSED
+}
+
+enum NotificationType {
+  ANNOUNCEMENT
+  GRADE_POSTED
+  ASSIGNMENT_DUE
+  MESSAGE
+  SYSTEM
+  PAYMENT
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  EXPIRED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+}
+
+enum FileOwnerType {
+  ASSIGNMENT_SUBMISSION
+  LESSON
+  USER_AVATAR
+  MESSAGE
+  CERTIFICATE
+  FORUM_POST
+  ORGANIZATION_ASSET
+}
+
+enum AIGenerationType {
+  LESSON
+  PRESENTATION
+  QUIZ
+  EXAM
+  FLASHCARDS
+  SUMMARY
+  FEEDBACK
+  GRADING
+  TRANSLATION
+  TUTOR_CHAT
+  PLAGIARISM_CHECK
+}
+
+// ============================================================================
+// IDENTITY & ACCESS (Auth, RBAC, Multi-tenancy)
+// ============================================================================
+
+model User {
+  id                String    @id @default(uuid())
+  email             String    @unique
+  passwordHash      String?
+  fullName          String
+  avatarUrl         String?
+  phone             String?
+  locale            String    @default("en")
+  timezone          String    @default("UTC")
+  emailVerifiedAt   DateTime?
+  mfaEnabled        Boolean   @default(false)
+  mfaSecret         String?
+  lastLoginAt       DateTime?
+  isActive          Boolean   @default(true)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  deletedAt         DateTime?
+
+  memberships       OrganizationMembership[]
+  refreshTokens     RefreshToken[]
+  taughtCourses     Course[]                  @relation("CourseTeacher")
+  enrollments       CourseEnrollment[]
+  submissions       AssignmentSubmission[]
+  quizAttempts      AssessmentAttempt[]
+  gradesGiven       Grade[]                   @relation("GradedBy")
+  gradesReceived    Grade[]                   @relation("GradeStudent")
+  attendanceRecords Attendance[]
+  certificates      Certificate[]
+  sentMessages      Message[]                 @relation("MessageSender")
+  notifications     Notification[]
+  forumPosts        ForumPost[]
+  auditLogs         AuditLog[]
+  activityLogs      ActivityLog[]
+  aiGenerations     AIGenerationLog[]
+  uploadedFiles     FileUpload[]
+  parentLinksAsParent  ParentStudentLink[]    @relation("ParentLink")
+  parentLinksAsStudent ParentStudentLink[]    @relation("StudentLink")
+  subscriptions     Subscription[]
+  createdEvents     CalendarEvent[]
+
+  @@index([email])
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String   @id @default(uuid())
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String   @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// Parents can be linked to one or more student accounts (read-only access
+// pattern enforced at the service layer, not the DB).
+model ParentStudentLink {
+  id        String   @id @default(uuid())
+  parentId  String
+  studentId String
+  parent    User     @relation("ParentLink", fields: [parentId], references: [id], onDelete: Cascade)
+  student   User     @relation("StudentLink", fields: [studentId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([parentId, studentId])
+  @@map("parent_student_links")
+}
+
+model Organization {
+  id          String            @id @default(uuid())
+  name        String
+  type        OrganizationType
+  country     String?
+  region      String?
+  timezone    String            @default("UTC")
+  settings    Json?             // feature flags, branding, locale defaults
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  deletedAt   DateTime?
+
+  memberships      OrganizationMembership[]
+  courses          Course[]
+  announcements    Announcement[]
+  subscriptions    Subscription[]
+  calendarEvents   CalendarEvent[]
+  auditLogs        AuditLog[]
+
+  @@map("organizations")
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  name        String   @unique // e.g. "student", "teacher", "school_admin", "proctor"
+  description String?
+  isSystem    Boolean  @default(false) // system roles can't be deleted via API
+
+  permissions      RolePermission[]
+  memberships      OrganizationMembership[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id       String @id @default(uuid())
+  resource String // e.g. "course", "grade", "user"
+  action   String // e.g. "create", "read", "update", "delete", "grade", "publish"
+
+  roles RolePermission[]
+
+  @@unique([resource, action])
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+// A user's membership + role within ONE organization. This is the tenant
+// boundary: all authorization checks are scoped to (user, organization).
+model OrganizationMembership {
+  id             String           @id @default(uuid())
+  userId         String
+  organizationId String
+  roleId         String
+  status         MembershipStatus @default(ACTIVE)
+  gradeLevel     Int?             // relevant for students
+  invitedAt      DateTime?
+  joinedAt       DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  role         Role         @relation(fields: [roleId], references: [id])
+
+  @@unique([userId, organizationId])
+  @@index([organizationId, roleId])
+  @@map("organization_memberships")
+}
+
+// ============================================================================
+// ACADEMIC: Courses, Modules, Lessons
+// ============================================================================
+
+model Course {
+  id             String       @id @default(uuid())
+  organizationId String
+  teacherId      String
+  title          String
+  description    String?
+  subject        String?
+  gradeLevel     Int?
+  thumbnailUrl   String?
+  status         CourseStatus @default(DRAFT)
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  teacher      User               @relation("CourseTeacher", fields: [teacherId], references: [id])
+  modules      Module[]
+  enrollments  CourseEnrollment[]
+  assignments  Assignment[]
+  assessments  Assessment[]
+  attendance   Attendance[]
+  grades       Grade[]
+  certificates Certificate[]
+  forumThreads ForumThread[]
+  calendarEvents CalendarEvent[]
+
+  @@index([organizationId, status])
+  @@map("courses")
+}
+
+model CourseEnrollment {
+  id         String           @id @default(uuid())
+  courseId   String
+  studentId  String
+  status     EnrollmentStatus @default(ACTIVE)
+  enrolledAt DateTime         @default(now())
+  completedAt DateTime?
+
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  student User   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, studentId])
+  @@index([studentId])
+  @@map("course_enrollments")
+}
+
+model Module {
+  id       String @id @default(uuid())
+  courseId String
+  title    String
+  order    Int
+
+  course  Course   @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lessons Lesson[]
+
+  @@index([courseId, order])
+  @@map("modules")
+}
+
+model Lesson {
+  id        String     @id @default(uuid())
+  moduleId  String
+  title     String
+  type      LessonType
+  content   Json?      // rich text / structured blocks
+  videoUrl  String?
+  order     Int
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  module    Module     @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  liveClass LiveClass?
+
+  @@index([moduleId, order])
+  @@map("lessons")
+}
+
+model LiveClass {
+  id          String   @id @default(uuid())
+  lessonId    String   @unique
+  scheduledAt DateTime
+  durationMin Int
+  provider    String   // e.g. "zoom", "daily", "livekit"
+  meetingUrl  String?
+  recordingUrl String?
+
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@map("live_classes")
+}
+
+// ============================================================================
+// ASSESSMENT: Assignments, Quizzes, Exams, Grading
+// ============================================================================
+
+model Assignment {
+  id          String    @id @default(uuid())
+  courseId    String
+  title       String
+  description String?
+  instructions Json?
+  dueDate     DateTime?
+  maxScore    Int       @default(100)
+  rubric      Json?
+  aiGenerated Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  deletedAt   DateTime?
+
+  course      Course                 @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  submissions AssignmentSubmission[]
+  grades      Grade[]
+
+  @@index([courseId, dueDate])
+  @@map("assignments")
+}
+
+model AssignmentSubmission {
+  id              String    @id @default(uuid())
+  assignmentId    String
+  studentId       String
+  content         String?   // text submission
+  submittedAt     DateTime  @default(now())
+  isLate          Boolean   @default(false)
+  aiFeedback      Json?     // { summary, suggestions, score }
+  plagiarismScore Float?
+  plagiarismReport Json?
+
+  assignment Assignment    @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  student    User          @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  files      FileUpload[]
+  grade      Grade?
+
+  @@unique([assignmentId, studentId])
+  @@index([studentId])
+  @@map("assignment_submissions")
+}
+
+// Unified model for both Quizzes and Exams — an Exam is an Assessment with
+// kind=EXAM and proctoring fields populated. Avoids duplicating the entire
+// question/attempt structure across two parallel tables.
+model Assessment {
+  id            String         @id @default(uuid())
+  courseId      String
+  kind          AssessmentKind
+  title         String
+  instructions  String?
+  timeLimitMin  Int?
+  maxAttempts   Int            @default(1)
+  shuffleQuestions Boolean     @default(false)
+  isProctored   Boolean        @default(false)
+  aiGenerated   Boolean        @default(false)
+  sourcePrompt  String?
+  availableFrom DateTime?
+  availableTo   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  deletedAt     DateTime?
+
+  course    Course              @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  questions Question[]
+  attempts  AssessmentAttempt[]
+  grades    Grade[]
+
+  @@index([courseId, kind])
+  @@map("assessments")
+}
+
+model Question {
+  id            String       @id @default(uuid())
+  assessmentId  String
+  type          QuestionType
+  text          String
+  options       Json?        // for MCQ/matching: [{id, text}]
+  correctAnswer Json?        // shape depends on `type`
+  points        Int          @default(1)
+  order         Int
+  explanation   String?
+
+  assessment Assessment @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  answers    AnswerResponse[]
+
+  @@index([assessmentId, order])
+  @@map("questions")
+}
+
+model AssessmentAttempt {
+  id          String        @id @default(uuid())
+  assessmentId String
+  studentId   String
+  status      AttemptStatus @default(IN_PROGRESS)
+  startedAt   DateTime      @default(now())
+  submittedAt DateTime?
+  score       Float?
+  proctorFlags Json?        // tab-switch events, webcam flags, etc.
+
+  assessment Assessment       @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  student    User             @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  answers    AnswerResponse[]
+  grade      Grade?
+
+  @@index([studentId, assessmentId])
+  @@map("assessment_attempts")
+}
+
+model AnswerResponse {
+  id         String  @id @default(uuid())
+  attemptId  String
+  questionId String
+  response   Json
+  isCorrect  Boolean?
+  pointsAwarded Float?
+  aiGraded   Boolean @default(false)
+
+  attempt  AssessmentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  question Question          @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([attemptId, questionId])
+  @@map("answer_responses")
+}
+
+// Single source of truth for the gradebook. Exactly one of
+// assignmentId / assessmentId / submissionId / attemptId is set.
+model Grade {
+  id           String   @id @default(uuid())
+  studentId    String
+  courseId     String
+  assignmentId String?
+  assessmentId String?
+  submissionId String?  @unique
+  attemptId    String?  @unique
+  score        Float
+  maxScore     Float
+  weight       Float    @default(1.0)
+  feedback     String?
+  gradedById   String?
+  gradedAt     DateTime @default(now())
+
+  student    User                  @relation("GradeStudent", fields: [studentId], references: [id], onDelete: Cascade)
+  course     Course                @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  assignment Assignment?           @relation(fields: [assignmentId], references: [id], onDelete: SetNull)
+  assessment Assessment?           @relation(fields: [assessmentId], references: [id], onDelete: SetNull)
+  submission AssignmentSubmission? @relation(fields: [submissionId], references: [id], onDelete: SetNull)
+  attempt    AssessmentAttempt?    @relation(fields: [attemptId], references: [id], onDelete: SetNull)
+  gradedBy   User?                 @relation("GradedBy", fields: [gradedById], references: [id])
+
+  @@index([studentId, courseId])
+  @@map("grades")
+}
+
+model Certificate {
+  id               String   @id @default(uuid())
+  studentId        String
+  courseId         String
+  issuedAt         DateTime @default(now())
+  verificationCode String   @unique
+  fileId           String?
+
+  student User         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course  Course        @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  file    FileUpload?   @relation(fields: [fileId], references: [id])
+
+  @@index([studentId])
+  @@map("certificates")
+}
+
+model Attendance {
+  id         String           @id @default(uuid())
+  courseId   String
+  studentId  String
+  date       DateTime         @db.Date
+  status     AttendanceStatus
+  recordedById String?
+  createdAt  DateTime         @default(now())
+
+  course  Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  student User   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, studentId, date])
+  @@map("attendance")
+}
+
+// ============================================================================
+// COMMUNICATION: Messaging, Announcements, Notifications, Forums, Calendar
+// ============================================================================
+
+model MessageThread {
+  id        String    @id @default(uuid())
+  subject   String?
+  createdAt DateTime  @default(now())
+  messages  Message[]
+
+  @@map("message_threads")
+}
+
+model Message {
+  id         String    @id @default(uuid())
+  threadId   String
+  senderId   String
+  content    String
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+
+  thread MessageThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  sender User          @relation("MessageSender", fields: [senderId], references: [id])
+  files  FileUpload[]
+
+  @@index([threadId])
+  @@map("messages")
+}
+
+model Announcement {
+  id             String    @id @default(uuid())
+  organizationId String
+  courseId       String?
+  title          String
+  content        String
+  audience       Json      // { roles: [...], gradeLevels: [...] } or "ALL"
+  publishedById  String?
+  publishedAt    DateTime  @default(now())
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, publishedAt])
+  @@map("announcements")
+}
+
+model Notification {
+  id        String            @id @default(uuid())
+  userId    String
+  type      NotificationType
+  title     String
+  body      String?
+  data      Json?
+  readAt    DateTime?
+  createdAt DateTime          @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+model ForumThread {
+  id        String   @id @default(uuid())
+  courseId  String
+  title     String
+  createdAt DateTime @default(now())
+  isPinned  Boolean  @default(false)
+  isLocked  Boolean  @default(false)
+
+  course Course      @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  posts  ForumPost[]
+
+  @@index([courseId])
+  @@map("forum_threads")
+}
+
+model ForumPost {
+  id        String   @id @default(uuid())
+  threadId  String
+  authorId  String
+  parentId  String?  // for nested replies
+  content   String
+  createdAt DateTime @default(now())
+  editedAt  DateTime?
+  deletedAt DateTime?
+
+  thread ForumThread  @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  author User         @relation(fields: [authorId], references: [id])
+  parent ForumPost?   @relation("ForumReplies", fields: [parentId], references: [id])
+  replies ForumPost[] @relation("ForumReplies")
+  files  FileUpload[]
+
+  @@index([threadId])
+  @@map("forum_posts")
+}
+
+model CalendarEvent {
+  id             String   @id @default(uuid())
+  organizationId String
+  courseId       String?
+  createdById    String
+  title          String
+  description    String?
+  startTime      DateTime
+  endTime        DateTime
+  eventType      String   // "class", "exam", "holiday", "deadline"
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  course       Course?      @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  createdBy    User         @relation(fields: [createdById], references: [id])
+
+  @@index([organizationId, startTime])
+  @@map("calendar_events")
+}
+
+// ============================================================================
+// FILES / MEDIA
+// ============================================================================
+
+model FileUpload {
+  id               String        @id @default(uuid())
+  uploaderId       String
+  fileName         String
+  mimeType         String
+  sizeBytes        Int
+  storageKey       String        // path/key in Supabase Storage or R2
+  storageProvider  String        @default("supabase")
+  ownerType        FileOwnerType
+  createdAt        DateTime      @default(now())
+
+  uploader   User                   @relation(fields: [uploaderId], references: [id])
+  submission AssignmentSubmission?  @relation(fields: [submissionId], references: [id])
+  submissionId String?
+  message    Message?               @relation(fields: [messageId], references: [id])
+  messageId  String?
+  forumPost  ForumPost?             @relation(fields: [forumPostId], references: [id])
+  forumPostId String?
+  certificates Certificate[]
+
+  @@index([ownerType])
+  @@map("file_uploads")
+}
+
+// ============================================================================
+// PAYMENTS / SUBSCRIPTIONS
+// ============================================================================
+
+model SubscriptionPlan {
+  id            String   @id @default(uuid())
+  name          String
+  priceCents    Int
+  currency      String   @default("USD")
+  interval      String   // "month" | "year"
+  features      Json
+  isActive      Boolean  @default(true)
+
+  subscriptions Subscription[]
+
+  @@map("subscription_plans")
+}
+
+model Subscription {
+  id                   String              @id @default(uuid())
+  organizationId       String?
+  userId               String?
+  planId               String
+  status               SubscriptionStatus  @default(TRIALING)
+  currentPeriodEnd     DateTime?
+  stripeCustomerId     String?
+  stripeSubscriptionId String?             @unique
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  organization Organization?     @relation(fields: [organizationId], references: [id])
+  user         User?             @relation(fields: [userId], references: [id])
+  plan         SubscriptionPlan  @relation(fields: [planId], references: [id])
+  payments     Payment[]
+
+  @@map("subscriptions")
+}
+
+model Payment {
+  id                    String        @id @default(uuid())
+  subscriptionId        String
+  amountCents           Int
+  currency              String        @default("USD")
+  status                PaymentStatus
+  provider              String        // "stripe"
+  providerTransactionId String?       @unique
+  createdAt             DateTime      @default(now())
+
+  subscription Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@map("payments")
+}
+
+// ============================================================================
+// AI
+// ============================================================================
+
+model AIGenerationLog {
+  id           String           @id @default(uuid())
+  userId       String
+  type         AIGenerationType
+  prompt       String
+  response     Json?
+  model        String
+  inputTokens  Int?
+  outputTokens Int?
+  relatedEntityType String?     // e.g. "course", "assignment"
+  relatedEntityId   String?
+  createdAt    DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type])
+  @@map("ai_generation_logs")
+}
+
+// ============================================================================
+// AUDIT & ACTIVITY
+// ============================================================================
+
+// Security-relevant events: auth, permission changes, data export/deletion.
+// Immutable, longer retention, restricted read access.
+model AuditLog {
+  id             String   @id @default(uuid())
+  userId         String?
+  organizationId String?
+  action         String   // "user.login", "role.updated", "grade.exported"
+  resource       String?
+  resourceId     String?
+  metadata       Json?
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime @default(now())
+
+  user         User?         @relation(fields: [userId], references: [id])
+  organization Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, createdAt])
+  @@index([userId, createdAt])
+  @@map("audit_logs")
+}
+
+// Product analytics: page views, lesson starts, quiz starts — high volume,
+// short retention, feeds the analytics dashboards.
+model ActivityLog {
+  id         String   @id @default(uuid())
+  userId     String
+  action     String   // "lesson.viewed", "quiz.started"
+  entityType String?
+  entityId   String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([entityType, entityId])
+  @@map("activity_logs")
+}
